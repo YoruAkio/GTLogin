@@ -7,7 +7,19 @@ import fs from 'fs';
 const app = express();
 const PORT = 3000;
 
-// @note trust proxy - set to number of proxies in front of app
+function getClientIp(req: Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  const xri = req.headers['x-real-ip'];
+  const forwarded = Array.isArray(xff) ? xff[0] : xff;
+  const realIp = Array.isArray(xri) ? xri[0] : xri;
+  return (
+    (forwarded as string)?.split(',')[0]?.trim() ||
+    (realIp as string) ||
+    req.socket.remoteAddress ||
+    'unknown'
+  );
+}
+
 app.set('trust proxy', 1);
 
 // @note middleware setup
@@ -28,14 +40,8 @@ app.use(limiter);
 // @note static files from public folder
 app.use(express.static(path.join(process.cwd(), 'public')));
 
-// @note request logging middleware
 app.use((req: Request, _res: Response, next: NextFunction) => {
-  const clientIp =
-    (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-    req.headers['x-real-ip'] ||
-    req.socket.remoteAddress ||
-    'unknown';
-
+  const clientIp = getClientIp(req);
   console.log(
     `[REQ] ${req.method} ${req.path} → ${clientIp} | ${_res.statusCode}`,
   );
@@ -75,6 +81,8 @@ app.all('/player/login/dashboard', async (req: Request, res: Response) => {
   res.send(htmlContent);
 });
 
+
+
 /**
  * @note validate login endpoint - validates GrowID credentials
  * @param req - express request with growId, password, _token
@@ -85,21 +93,65 @@ app.all(
   async (req: Request, res: Response) => {
     try {
       const formData = req.body as Record<string, string>;
+      const email = formData.email;
       const _token = formData._token;
       const growId = formData.growId;
       const password = formData.password;
-      const email = formData.email;
 
-      let token = '';
+      // @note registration flow when email is provided
       if (email) {
-        token = Buffer.from(
-          `_token=${_token}&growId=${growId}&password=${password}&email=${email}&reg=1`,
+        const confirmPassword = formData.password_confirmation;
+        const clientData = btoa(growId || '');
+        const templatePath = path.join(process.cwd(), 'template', 'dashboard.html');
+        const templateContent = fs.readFileSync(templatePath, 'utf-8');
+
+        if (!growId || !password) {
+          const errorMessage = 'Missing GrowID or password for registration.';
+          const errorHtml = `<div class="text-danger text-danger-wrapper"><ul><li>${errorMessage}</li></ul></div>`;
+          let htmlContent = templateContent.replace('{{ data }}', Buffer.from(clientData).toString('base64'));
+          htmlContent = htmlContent.replace('<div class="row div-content-center">', `${errorHtml}<div class="row div-content-center">`);
+          res.setHeader('Content-Type', 'text/html');
+          res.send(htmlContent);
+          return;
+        }
+
+        if (confirmPassword && password !== confirmPassword) {
+          const errorMessage = 'Passwords do not match.';
+          const errorHtml = `<div class="text-danger text-danger-wrapper"><ul><li>${errorMessage}</li></ul></div>`;
+          let htmlContent = templateContent.replace('{{ data }}', Buffer.from(clientData).toString('base64'));
+          htmlContent = htmlContent.replace('<div class="row div-content-center">', `${errorHtml}<div class="row div-content-center">`);
+          res.setHeader('Content-Type', 'text/html');
+          res.send(htmlContent);
+          return;
+        }
+
+        const token = Buffer.from(
+          `_token=${_token}&growId=${growId}&password=${password}&reg=1`,
         ).toString('base64');
-      } else {
-        token = Buffer.from(
-          `_token=${_token}&growId=${growId}&password=${password}&reg=0`,
-        ).toString('base64');
+
+        res.send(
+          JSON.stringify({
+            status: 'success',
+            message: 'Account Created and Validated.',
+            token,
+            url: '',
+            accountType: 'growtopia',
+          }),
+        );
+        return;
       }
+
+      if (!growId || !password) {
+        res.status(200).json({
+          status: 'error',
+          message: 'Missing growId or password',
+        });
+        return;
+      }
+
+      const token = Buffer.from(
+        `_token=${_token}&growId=${growId}&password=${password}&reg=0`,
+      ).toString('base64');
 
       res.send(
         JSON.stringify({
@@ -208,11 +260,11 @@ app.all(
         'utf-8',
       );
 
-      // @note remove &reg=0/1 from decodedRefreshToken if available
-      if (decodedRefreshToken.includes('&reg=0')) {
+      const tokenParams = new URLSearchParams(decodedRefreshToken);
+      const isReg = tokenParams.get('reg') === '1';
+
+      if (!isReg && decodedRefreshToken.includes('&reg=0')) {
         decodedRefreshToken = decodedRefreshToken.replace('&reg=0', '');
-      } else if (decodedRefreshToken.includes('&reg=1')) {
-        decodedRefreshToken = decodedRefreshToken.replace('&reg=1', '');
       }
 
       const token = Buffer.from(
